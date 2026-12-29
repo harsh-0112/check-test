@@ -7,21 +7,39 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - name: Request DoT API
+      - name: Check DoT categories
         run: |
           python - <<'PY'
           import json
           from urllib.error import HTTPError
           from urllib.request import urlopen
 
-          url = "https://www.dot.gov.in/cms/wp-json/document/documents?document_category=orders-and-notices&limit=3&page=1"
+          categories = [
+              "orders-and-notices",
+              "press-release",
+              "acts-and-policy",
+              "gazette-notifications",
+              "publications",
+              "reports",
+          ]
+          failed = False
 
-          try:
-              with urlopen(url, timeout=30) as response:
-                  data = json.loads(response.read())
-                  print("HTTP status:", response.status)
-                  print("Posts found:", len(data.get("posts", [])))
-          except HTTPError as error:
-              print("HTTP status:", error.code)
-              raise
+          for category in categories:
+              url = (
+                  "https://www.dot.gov.in/cms/wp-json/document/documents"
+                  f"?document_category={category}&limit=3&page=1"
+              )
+              try:
+                  with urlopen(url, timeout=30) as response:
+                      data = json.loads(response.read())
+                      print(
+                          f"{category}: HTTP {response.status}; "
+                          f"posts found: {len(data.get('posts', []))}"
+                      )
+              except HTTPError as error:
+                  print(f"{category}: HTTP {error.code}")
+                  failed = True
+
+          if failed:
+              raise SystemExit("At least one category request failed.")
           PY
