@@ -22,10 +22,41 @@ jobs:
         run: python -m pip install requests gspread
 
       - name: Collect DoT items
+        id: dot
+        continue-on-error: true
         run: python dot_collection.py
 
+      - name: Collect MeitY items
+        id: meity
+        continue-on-error: true
+        run: python meity_collection.py
+
       - name: Append new items to the Google Sheet
-        run: python push_to_sheet.py --dot-only
+        id: upload
+        run: python push_to_sheet.py --items-only
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+
+      - name: Report collection or upload failures
+        if: ${{ always() && (steps.dot.outcome == 'failure' || steps.meity.outcome == 'failure' || steps.upload.outcome == 'failure') }}
+        env:
+          DOT_OUTCOME: ${{ steps.dot.outcome }}
+          MEITY_OUTCOME: ${{ steps.meity.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          failures=()
+          if [ "$DOT_OUTCOME" = "failure" ]; then
+            echo "::error::DoT source failed."
+            failures+=("DoT")
+          fi
+          if [ "$MEITY_OUTCOME" = "failure" ]; then
+            echo "::error::MeitY source failed."
+            failures+=("MeitY")
+          fi
+          if [ "$UPLOAD_OUTCOME" = "failure" ]; then
+            echo "::error::Google Sheets upload failed."
+            failures+=("Google Sheets upload")
+          fi
+          printf 'Run failed for: %s\n' "$(IFS=', '; echo "${failures[*]}")"
+          exit 1
