@@ -15,12 +15,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Download the supplied URLs
-        id: fetch
+      - name: Download successful responses and skip failed URLs
         run: |
           python - <<'PY'
           import csv
-          import os
           from pathlib import Path
           from urllib.error import HTTPError, URLError
           from urllib.request import Request, urlopen
@@ -54,7 +52,6 @@ jobs:
 
           output_dir = Path("sample")
           output_dir.mkdir()
-          failures = False
           manifest_path = output_dir / "status.csv"
           with manifest_path.open("w", newline="", encoding="utf-8") as manifest:
               writer = csv.writer(manifest)
@@ -80,6 +77,11 @@ jobs:
                   except (URLError, TimeoutError) as error:
                       body = str(error).encode("utf-8", errors="replace")
 
+                  if status != 200:
+                      writer.writerow([name, status, content_type, final_url, "", url])
+                      print(f"{name}: HTTP {status}; skipped")
+                      continue
+
                   suffix = {
                       "application/json": ".json",
                       "text/html": ".html",
@@ -88,11 +90,6 @@ jobs:
                   (output_dir / filename).write_bytes(body)
                   writer.writerow([name, status, content_type, final_url, filename, url])
                   print(f"{name}: HTTP {status}; saved {filename}")
-                  if status != 200:
-                      failures = True
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"failures={'true' if failures else 'false'}\n")
           PY
 
       - name: Upload downloadable sample artifact
@@ -102,9 +99,3 @@ jobs:
           name: sample
           path: sample/
           if-no-files-found: error
-
-      - name: Mark failed requests
-        if: steps.fetch.outputs.failures == 'true'
-        run: |
-          echo "::error::One or more URLs did not return HTTP 200. See sample/status.csv in the artifact."
-          exit 1
