@@ -42,6 +42,7 @@ def pdf_url(file_id):
 
 cutoff = date.today() - timedelta(days=DAYS_BACK)
 rows, seen = [], set()
+source_failures = []
 
 for category in CATEGORIES:
     try:
@@ -77,6 +78,7 @@ for category in CATEGORIES:
             rows.append([day, "DoT", title, link, category])
     except Exception as error:  # one bad category should not stop the rest
         print(f"{category}: FAILED - {error!r}")
+        source_failures.append(category)
 
 rows.sort(key=lambda row: row[0], reverse=True)
 
@@ -87,3 +89,7 @@ with open("dot_items.csv", "w", newline="", encoding="utf-8-sig") as f:
         writer.writerow([day.strftime("%d/%m/%Y"), *rest])
 
 print(f"Saved {len(rows)} items to dot_items.csv")
+if source_failures:
+    raise SystemExit(
+        "DoT source failed for categories: " + ", ".join(source_failures)
+    )
