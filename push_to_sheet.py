@@ -138,6 +138,11 @@ def main():
         action="store_true",
         help="Upload DoT items only; skip MeitY items and PDF text",
     )
+    parser.add_argument(
+        "--items-only",
+        action="store_true",
+        help="Upload DoT and MeitY items; skip extracted PDF text",
+    )
     args = parser.parse_args()
     if not args.spreadsheet_id:
         parser.error(
@@ -153,7 +158,8 @@ def main():
     if not args.dot_only and meity_csv_path.is_file():
         items.extend(read_items(meity_csv_path))
     pdf_text_items = (
-        [] if args.dot_only else read_pdf_text_items(pdf_text_path)
+        [] if args.dot_only or args.items_only
+        else read_pdf_text_items(pdf_text_path)
     )
 
     import gspread
