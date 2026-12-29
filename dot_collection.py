@@ -12,7 +12,8 @@ SKIP_TITLE_TERMS = [
     "Nomination",
 ]
 CATEGORIES = ["orders-and-notices", "press-release", "acts-and-policy",
-              "gazette-notifications", "publications", "reports"]
+              "gazette-notifications", "publications", "reports",
+              "guidelines"]
 BASE = "https://www.dot.gov.in/cms/wp-json"
 
 
