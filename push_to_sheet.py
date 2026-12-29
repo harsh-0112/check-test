@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import sys
@@ -10,6 +11,9 @@ from pathlib import Path
 
 TAB_NAME = "Add items"
 HEADERS = ["Date", "Ministry", "Title", "Link"]
+LOG_TAB_NAME = "Log"
+WORKFLOW_LOG_COLUMN = 18
+WORKFLOW_LOG_HEADER = "Successful GitHub Actions run (Asia/Kolkata)"
 PDF_TEXT_TAB = "PDF text"
 PDF_TEXT_HEADERS = [
     "Link",
@@ -119,6 +123,33 @@ def create_gspread_client(gspread, credentials_path, scopes):
     return gspread.service_account(filename=str(credentials_path), scopes=scopes)
 
 
+def log_successful_run(spreadsheet):
+    """Append the successful workflow time in the Log tab's column R."""
+    worksheet = spreadsheet.worksheet(LOG_TAB_NAME)
+    if worksheet.col_count < WORKFLOW_LOG_COLUMN:
+        worksheet.add_cols(WORKFLOW_LOG_COLUMN - worksheet.col_count)
+
+    log_values = worksheet.col_values(WORKFLOW_LOG_COLUMN)
+    if log_values and log_values[0] != WORKFLOW_LOG_HEADER:
+        raise ValueError(
+            'The "Log" tab cell R1 is in use; expected header: '
+            + WORKFLOW_LOG_HEADER
+        )
+    if not log_values:
+        worksheet.update_cell(1, WORKFLOW_LOG_COLUMN, WORKFLOW_LOG_HEADER)
+        log_values = [WORKFLOW_LOG_HEADER]
+
+    timestamp = (
+        datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    ).strftime("%d/%m/%Y %H:%M:%S")
+    row_number = max(2, len(log_values) + 1)
+    worksheet.update_cell(row_number, WORKFLOW_LOG_COLUMN, timestamp)
+    print(
+        f"Logged successful workflow run at {timestamp} IST "
+        f"in Log!R{row_number}."
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Append DoT/MeitY items and PDF text to the Google Sheet."
@@ -143,33 +174,45 @@ def main():
         action="store_true",
         help="Upload DoT and MeitY items; skip extracted PDF text",
     )
+    parser.add_argument(
+        "--log-success",
+        action="store_true",
+        help="Append the successful workflow time to the Log tab",
+    )
     args = parser.parse_args()
     if not args.spreadsheet_id:
         parser.error(
             "provide --spreadsheet-id or set the GOOGLE_SHEET_ID environment variable"
         )
+    if args.log_success and (args.dry_run or args.dot_only or args.items_only):
+        parser.error("--log-success cannot be combined with upload options")
 
     script_dir = Path(__file__).resolve().parent
-    csv_path = script_dir / "dot_items.csv"
-    meity_csv_path = script_dir / "meity_items.csv"
-    trai_csv_path = script_dir / "trai_items.csv"
-    pdf_text_path = script_dir / "dot_text.csv"
     credentials_path = script_dir / "service_account.json"
-    items = read_items(csv_path)
-    if not args.dot_only and meity_csv_path.is_file():
-        items.extend(read_items(meity_csv_path))
-    if not args.dot_only and trai_csv_path.is_file():
-        items.extend(read_items(trai_csv_path))
-    pdf_text_items = (
-        [] if args.dot_only or args.items_only
-        else read_pdf_text_items(pdf_text_path)
-    )
+    if not args.log_success:
+        csv_path = script_dir / "dot_items.csv"
+        meity_csv_path = script_dir / "meity_items.csv"
+        trai_csv_path = script_dir / "trai_items.csv"
+        pdf_text_path = script_dir / "dot_text.csv"
+        items = read_items(csv_path)
+        if not args.dot_only and meity_csv_path.is_file():
+            items.extend(read_items(meity_csv_path))
+        if not args.dot_only and trai_csv_path.is_file():
+            items.extend(read_items(trai_csv_path))
+        pdf_text_items = (
+            [] if args.dot_only or args.items_only
+            else read_pdf_text_items(pdf_text_path)
+        )
 
     import gspread
 
     scopes = READONLY_SCOPES if args.dry_run else SCOPES
     client = create_gspread_client(gspread, credentials_path, scopes)
     spreadsheet = client.open_by_key(args.spreadsheet_id)
+    if args.log_success:
+        log_successful_run(spreadsheet)
+        return
+
     worksheet = spreadsheet.worksheet(TAB_NAME)
 
     headers = worksheet.row_values(1)[:len(HEADERS)]
