@@ -152,11 +152,14 @@ def main():
     script_dir = Path(__file__).resolve().parent
     csv_path = script_dir / "dot_items.csv"
     meity_csv_path = script_dir / "meity_items.csv"
+    trai_csv_path = script_dir / "trai_items.csv"
     pdf_text_path = script_dir / "dot_text.csv"
     credentials_path = script_dir / "service_account.json"
     items = read_items(csv_path)
     if not args.dot_only and meity_csv_path.is_file():
         items.extend(read_items(meity_csv_path))
+    if not args.dot_only and trai_csv_path.is_file():
+        items.extend(read_items(trai_csv_path))
     pdf_text_items = (
         [] if args.dot_only or args.items_only
         else read_pdf_text_items(pdf_text_path)
