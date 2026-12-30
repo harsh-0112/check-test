@@ -22,7 +22,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y tesseract-ocr
-          python -m pip install gspread requests pypdf pypdfium2
+          python -m pip install gspread requests pypdf pypdfium2 Pillow
 
       - name: Test summaries on three government documents
         run: python summarize_gov_docs.py --limit 3
