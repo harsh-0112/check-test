@@ -25,7 +25,10 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: python -m pip install requests gspread pypdf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr
+          python -m pip install requests gspread pypdf pypdfium2 Pillow
 
       - name: Collect DoT items
         id: dot
@@ -56,6 +59,19 @@ jobs:
         env:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+
+      - name: Summarize recent government documents
+        id: gov_summaries
+        continue-on-error: true
+        run: python summarize_gov_docs.py --production
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+
+      - name: Warn if document summaries could not be processed
+        if: ${{ always() && steps.gov_summaries.outcome == 'failure' }}
+        run: echo "::warning::Government document summaries could not be processed; see Log column T. Collection continues."
 
       - name: Report collection or upload failures
         if: ${{ always() && (steps.dot.outcome == 'failure' || steps.meity.outcome == 'failure' || steps.trai.outcome == 'failure' || steps.subscriber_stats.outcome == 'failure' || steps.upload.outcome == 'failure') }}
