@@ -45,7 +45,7 @@ jobs:
         continue-on-error: true
         run: python trai_collection.py
 
-      - name: Update monthly TRAI subscriber statistics
+      - name: Update monthly TRAI subscribers and quarterly FWA statistics
         id: subscriber_stats
         continue-on-error: true
         run: python trai_subscriber_stats.py
