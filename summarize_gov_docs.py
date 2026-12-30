@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+from datetime import datetime
 from html.parser import HTMLParser
 from io import BytesIO
 import json
@@ -27,6 +28,13 @@ SECTIONS = (
     "RoW",
     "Other ministry/state/research",
 )
+SHEET_READONLY_SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
+GOVERNMENT_MINISTRIES = {
+    "dot": "DoT",
+    "meity": "MeitY",
+    "trai": "TRAI",
+    "tec": "TEC",
+}
 VOID_TAGS = {
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
@@ -175,6 +183,81 @@ def extract_document(url):
     if len(text) < 100:
         raise ValueError("The link did not contain readable document text.")
     return text, "plain text page"
+
+
+def read_sheet_documents(service_account_json, spreadsheet_id, limit):
+    if not service_account_json or not spreadsheet_id:
+        raise ValueError(
+            "Both GOOGLE_SERVICE_ACCOUNT_JSON and GOOGLE_SHEET_ID are required."
+        )
+
+    import gspread
+    from google.oauth2.service_account import Credentials
+
+    service_account_info = json.loads(service_account_json)
+    credentials = Credentials.from_service_account_info(
+        service_account_info,
+        scopes=SHEET_READONLY_SCOPES,
+    )
+    client = gspread.authorize(credentials)
+    worksheet = client.open_by_key(spreadsheet_id).worksheet("Add items")
+    values = worksheet.get_all_values()
+    expected_headers = ["Date", "Ministry", "Title", "Link"]
+    if not values or values[0][:len(expected_headers)] != expected_headers:
+        raise ValueError(
+            'The "Add items" tab must start with Date, Ministry, Title, Link.'
+        )
+
+    documents = []
+    seen = set()
+    for row_number, row in enumerate(values[1:], start=2):
+        row = row + [""] * max(0, len(expected_headers) - len(row))
+        date_text, ministry_text, title, link = (
+            str(value or "").strip() for value in row[:4]
+        )
+        ministry = GOVERNMENT_MINISTRIES.get(ministry_text.casefold())
+        if not ministry:
+            continue
+        if not date_text or not title or not link:
+            raise ValueError(
+                f"Add items row {row_number} has a blank Date, Title, or Link."
+            )
+        try:
+            item_date = datetime.strptime(date_text, "%d/%m/%Y").date()
+        except ValueError as error:
+            raise ValueError(
+                f"Add items row {row_number} Date is not in DD/MM/YYYY format."
+            ) from error
+        if not link.lower().startswith(("http://", "https://")):
+            raise ValueError(
+                f"Add items row {row_number} Link is not an HTTP(S) URL."
+            )
+        if link in seen:
+            continue
+        seen.add(link)
+        documents.append(
+            {
+                "date": date_text,
+                "date_sort": item_date,
+                "row_number": row_number,
+                "title": title,
+                "ministry": ministry,
+                "url": link,
+            }
+        )
+
+    documents.sort(
+        key=lambda document: (document["date_sort"], document["row_number"]),
+        reverse=True,
+    )
+    return [
+        {
+            key: value
+            for key, value in document.items()
+            if key not in ("date_sort", "row_number")
+        }
+        for document in documents[:limit]
+    ]
 
 
 def read_test_documents(directory, limit):
@@ -377,6 +460,21 @@ def write_step_summary(results):
         print("\n".join(lines))
 
 
+def write_input_error(message):
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    text = (
+        "## Government-document summary test (no Sheet writes or mail)\n\n"
+        "**Test setup issue:** "
+        + markdown_cell(message)
+        + "\n"
+    )
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as output:
+            output.write(text)
+    else:
+        print(text)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Test Gemini summaries on collected government documents."
@@ -385,16 +483,50 @@ def main():
         "--directory",
         type=Path,
         default=Path(__file__).resolve().parent,
-        help="Directory containing dot_items.csv and meity_items.csv.",
+        help="Local fallback directory containing government item CSV files.",
     )
     parser.add_argument("--limit", type=int, default=3)
     args = parser.parse_args()
     if args.limit < 1:
         raise ValueError("--limit must be at least 1.")
 
-    documents = read_test_documents(args.directory, args.limit)
-    if not documents:
-        print("::warning::No sample government documents were found.")
+    try:
+        if (
+            "GOOGLE_SERVICE_ACCOUNT_JSON" in os.environ
+            or "GOOGLE_SHEET_ID" in os.environ
+        ):
+            documents = read_sheet_documents(
+                os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip(),
+                os.environ.get("GOOGLE_SHEET_ID", "").strip(),
+                args.limit,
+            )
+        else:
+            documents = read_test_documents(args.directory, args.limit)
+    except Exception as error:
+        write_input_error(f"{type(error).__name__}: {error}")
+        print(
+            "::warning::Could not load test documents from the configured source; "
+            "see the Actions summary and log."
+        )
+        return
+
+    if len(documents) < args.limit:
+        message = (
+            f"Need {args.limit} distinct government documents, but found "
+            f"{len(documents)}."
+        )
+        results = [
+            {
+                "document": document,
+                "error": "Not summarized: " + message,
+            }
+            for document in documents
+        ]
+        if results:
+            write_step_summary(results)
+        else:
+            write_input_error(message)
+        print("::warning::" + message + " See the Actions summary.")
         return
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
