@@ -25,11 +25,11 @@ ERROR_LOG_COLUMN = 19
 ERROR_LOG_HEADER = "TRAI subscriber statistics errors (Asia/Kolkata)"
 HEADERS = [
     "Data month",
-    "Total subscribers (million)",
+    "Total subscribers (million)",  
     "Private operators (%)",
     "PSU operators (%)",
     "Tele-density excluding M2M cellular mobile (%)",
-    "Total wireless (Mobile + FWA) subscribers (million)",
+    "Total wireless (Mobile + FWA + M2M) subscribers (million)",
     "Report release date",
     "Report title",
     "Source URL",
@@ -355,7 +355,7 @@ def parse_report_pdf(pdf_content, listed_data_month):
         "private_share": format_percentage(private_total, total_subscribers),
         "psu_share": format_percentage(psu_total, total_subscribers),
         "tele_density": f"{combined_tele_density:.2f}",
-        "total_wireless": format_millions(mobile_total + fwa_total),
+        "total_wireless": format_millions(wireless_total),
     }
 
 
