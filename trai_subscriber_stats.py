@@ -34,6 +34,17 @@ FWA_HEADERS = [
     "Wireless (FWA) Subscribers (million)",
     "FWA PDF link",
 ]
+WIRELESS_EXCLUDING_M2M_COLUMN = 14
+WIRELESS_EXCLUDING_M2M_HEADER = (
+    "Total Wireless (Mobile + FWA) subscribers excluding M2M (million)"
+)
+WIRELESS_DATA_USAGE_COLUMN = 15
+WIRELESS_DATA_USAGE_HEADERS = [
+    "Wireless data usage quarter end",
+    "Average wireless data usage per wireless data subscriber per month (GB)",
+    "Average revenue realization per GB of wireless data during the quarter (INR)",
+    "Wireless data usage PDF link",
+]
 HEADERS = [
     "Data month",
     "Total subscribers (million)",  
@@ -266,6 +277,55 @@ def parse_performance_indicator_fwa_pdf(pdf_content, listed_quarter_end):
     }
 
 
+def parse_wireless_data_usage_pdf(pdf_content):
+    reader = PdfReader(BytesIO(pdf_content), strict=False)
+    usage_pattern = re.compile(
+        r"Average\s+Wireless\s+Data\s+Usage\s+per\s+wireless\s+data\s+"
+        r"subscriber\s+per\s+month\s+([\d,]+(?:\.\d+)?)\s*GB",
+        flags=re.IGNORECASE,
+    )
+    revenue_pattern = re.compile(
+        r"Average\s+revenue\s+realization\s+per\s+GB\s+for\s+wireless\s+"
+        r"data\s+usage\s+during\s+the\s+quarter\s*(?:\u20b9\s*)?"
+        r"([\d,]+(?:\.\d+)?)",
+        flags=re.IGNORECASE,
+    )
+    matches = []
+    for page_number, page in enumerate(reader.pages, start=1):
+        normalized = re.sub(r"\s+", " ", page.extract_text() or "")
+        usage_match = usage_pattern.search(normalized)
+        revenue_match = revenue_pattern.search(normalized)
+        if not usage_match and not revenue_match:
+            continue
+        if not usage_match or not revenue_match:
+            raise ValueError(
+                "The TRAI wireless data usage snapshot is incomplete."
+            )
+        matches.append(
+            (
+                page_number,
+                usage_match.group(1).replace(",", ""),
+                revenue_match.group(1).replace(",", ""),
+            )
+        )
+
+    if len(matches) != 1:
+        raise ValueError(
+            "Expected one complete TRAI wireless data usage snapshot; "
+            f"found {len(matches)}."
+        )
+    page_number, usage, revenue = matches[0]
+    return {
+        "average_wireless_data_usage": str(
+            Decimal(usage).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        ),
+        "average_revenue_realization_per_gb": str(
+            Decimal(revenue).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        ),
+        "data_usage_page": page_number,
+    }
+
+
 def find_pdf_page(reader, phrase, description):
     for page in reader.pages:
         page_text = page.extract_text() or ""
@@ -460,7 +520,44 @@ def parse_report_pdf(pdf_content, listed_data_month):
         "psu_share": format_percentage(psu_total, total_subscribers),
         "tele_density": f"{combined_tele_density:.2f}",
         "total_wireless": format_millions(wireless_total),
+        "total_wireless_excluding_m2m": format_millions(
+            mobile_total + fwa_total
+        ),
     }
+
+
+def read_saved_wireless_excluding_m2m(spreadsheet_id):
+    import gspread
+
+    credentials_path = Path(__file__).resolve().parent / "service_account.json"
+    client = create_gspread_client(gspread, credentials_path, SCOPES)
+    spreadsheet = client.open_by_key(spreadsheet_id)
+    try:
+        worksheet = spreadsheet.worksheet(TAB_NAME)
+    except gspread.exceptions.WorksheetNotFound:
+        return None
+
+    headers = worksheet.row_values(1)
+    values = worksheet.row_values(2)
+    header = (
+        headers[WIRELESS_EXCLUDING_M2M_COLUMN - 1]
+        if len(headers) >= WIRELESS_EXCLUDING_M2M_COLUMN
+        else ""
+    )
+    value = (
+        values[WIRELESS_EXCLUDING_M2M_COLUMN - 1]
+        if len(values) >= WIRELESS_EXCLUDING_M2M_COLUMN
+        else ""
+    )
+    if header and header != WIRELESS_EXCLUDING_M2M_HEADER:
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has an unexpected wireless subscriber header.'
+        )
+    if not header and value:
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has wireless subscriber data without a header.'
+        )
+    return str(value).strip() if value else None
 
 
 def read_saved_data_month(spreadsheet_id):
@@ -503,7 +600,10 @@ def read_saved_data_month(spreadsheet_id):
     return saved_month
 
 
-def fetch_latest_stats(saved_data_month=None):
+def fetch_latest_stats(
+    saved_data_month=None,
+    wireless_excluding_m2m_missing=False,
+):
     page_response = requests.get(
         REPORTS_URL, headers=REQUEST_HEADERS, timeout=30
     )
@@ -511,14 +611,17 @@ def fetch_latest_stats(saved_data_month=None):
     title, pdf_url, data_month, release_date_text = latest_monthly_report(
         page_response.text
     )
-    if saved_data_month and datetime.strptime(
-        data_month, "%B %Y"
-    ) <= datetime.strptime(saved_data_month, "%B %Y"):
-        print(
-            f"No newer TRAI report found; keeping saved values for "
-            f"{saved_data_month}."
-        )
-        return None
+    if saved_data_month:
+        saved_period = datetime.strptime(saved_data_month, "%B %Y")
+        report_period = datetime.strptime(data_month, "%B %Y")
+        if report_period < saved_period or (
+            report_period == saved_period and not wireless_excluding_m2m_missing
+        ):
+            print(
+                f"No newer TRAI report found; keeping saved values for "
+                f"{saved_data_month}."
+            )
+            return None
 
     pdf_response = requests.get(pdf_url, headers=REQUEST_HEADERS, timeout=60)
     pdf_response.raise_for_status()
@@ -577,7 +680,58 @@ def read_saved_fwa_quarter(spreadsheet_id):
         ) from error
 
 
-def fetch_latest_fwa_stats(saved_quarter_end=None):
+def read_saved_wireless_data_usage_quarter(spreadsheet_id):
+    import gspread
+
+    credentials_path = Path(__file__).resolve().parent / "service_account.json"
+    client = create_gspread_client(gspread, credentials_path, SCOPES)
+    spreadsheet = client.open_by_key(spreadsheet_id)
+    try:
+        worksheet = spreadsheet.worksheet(TAB_NAME)
+    except gspread.exceptions.WorksheetNotFound:
+        return None
+
+    headers = worksheet.row_values(1)
+    values = worksheet.row_values(2)
+    usage_headers = headers[
+        WIRELESS_DATA_USAGE_COLUMN - 1:
+        WIRELESS_DATA_USAGE_COLUMN - 1 + len(WIRELESS_DATA_USAGE_HEADERS)
+    ]
+    usage_values = values[
+        WIRELESS_DATA_USAGE_COLUMN - 1:
+        WIRELESS_DATA_USAGE_COLUMN - 1 + len(WIRELESS_DATA_USAGE_HEADERS)
+    ]
+    if not any(value.strip() for value in usage_headers):
+        if any(value.strip() for value in usage_values):
+            raise ValueError(
+                f'The "{TAB_NAME}" tab has wireless data usage values '
+                "but no header row."
+            )
+        return None
+    if usage_headers != WIRELESS_DATA_USAGE_HEADERS:
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has unexpected wireless data usage headers.'
+        )
+    if not any(value.strip() for value in usage_values):
+        return None
+    if len(usage_values) < len(WIRELESS_DATA_USAGE_HEADERS) or not all(
+        value.strip() for value in usage_values
+    ):
+        raise ValueError(
+            f'The latest wireless data usage row in "{TAB_NAME}" is incomplete.'
+        )
+    try:
+        return datetime.strptime(usage_values[0], "%d %B %Y").date()
+    except ValueError as error:
+        raise ValueError(
+            f'The saved wireless data usage quarter in "{TAB_NAME}" is invalid.'
+        ) from error
+
+
+def fetch_latest_fwa_stats(
+    saved_quarter_end=None,
+    saved_usage_quarter_end=None,
+):
     page_response = requests.get(
         PERFORMANCE_INDICATOR_REPORTS_URL,
         headers=REQUEST_HEADERS,
@@ -587,10 +741,15 @@ def fetch_latest_fwa_stats(saved_quarter_end=None):
     quarter_end, title, pdf_url = latest_quarterly_performance_report(
         page_response.text
     )
-    if saved_quarter_end and quarter_end <= saved_quarter_end:
+    if (
+        saved_quarter_end
+        and saved_usage_quarter_end
+        and quarter_end <= saved_quarter_end
+        and quarter_end <= saved_usage_quarter_end
+    ):
         print(
             "No newer TRAI Performance Indicators quarter found; keeping "
-            f"the saved FWA value for {saved_quarter_end:%d %B %Y}."
+            f"the saved values for {quarter_end:%d %B %Y}."
         )
         return None
 
@@ -599,6 +758,11 @@ def fetch_latest_fwa_stats(saved_quarter_end=None):
     stats = parse_performance_indicator_fwa_pdf(
         pdf_response.content, quarter_end
     )
+    if not saved_usage_quarter_end or quarter_end > saved_usage_quarter_end:
+        try:
+            stats.update(parse_wireless_data_usage_pdf(pdf_response.content))
+        except Exception as error:
+            stats["wireless_data_usage_error"] = str(error)
     stats.update(
         {
             "report_title": title,
@@ -621,17 +785,43 @@ def write_stats_to_sheet(stats, spreadsheet_id):
         worksheet = spreadsheet.worksheet(TAB_NAME)
     except gspread.exceptions.WorksheetNotFound:
         worksheet = spreadsheet.add_worksheet(
-            title=TAB_NAME, rows=2, cols=len(HEADERS)
+            title=TAB_NAME,
+            rows=2,
+            cols=WIRELESS_EXCLUDING_M2M_COLUMN,
         )
 
-    existing_headers = worksheet.row_values(1)[:len(HEADERS)]
+    required_columns = WIRELESS_EXCLUDING_M2M_COLUMN
+    if worksheet.col_count < required_columns:
+        worksheet.add_cols(required_columns - worksheet.col_count)
+
+    all_headers = worksheet.row_values(1)
+    existing_headers = all_headers[:len(HEADERS)]
+    wireless_header = (
+        all_headers[WIRELESS_EXCLUDING_M2M_COLUMN - 1]
+        if len(all_headers) >= WIRELESS_EXCLUDING_M2M_COLUMN
+        else ""
+    )
     if not any(value.strip() for value in existing_headers):
         existing_headers = []
     if existing_headers and existing_headers != HEADERS:
         raise ValueError(
             f'The "{TAB_NAME}" tab has unexpected column headers.'
         )
-    saved_values = worksheet.row_values(2)[:len(HEADERS)]
+    saved_row = worksheet.row_values(2)
+    saved_values = saved_row[:len(HEADERS)]
+    saved_wireless = (
+        saved_row[WIRELESS_EXCLUDING_M2M_COLUMN - 1]
+        if len(saved_row) >= WIRELESS_EXCLUDING_M2M_COLUMN
+        else ""
+    )
+    if wireless_header and wireless_header != WIRELESS_EXCLUDING_M2M_HEADER:
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has an unexpected wireless subscriber header.'
+        )
+    if not wireless_header and saved_wireless:
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has wireless subscriber data without a header.'
+        )
     if not any(value.strip() for value in saved_values):
         saved_values = []
     if not existing_headers and saved_values:
@@ -649,6 +839,28 @@ def write_stats_to_sheet(stats, spreadsheet_id):
                 f'The saved data month in the "{TAB_NAME}" tab is invalid.'
             ) from error
         if saved_period >= new_period:
+            if saved_period == new_period and not saved_wireless:
+                updates = []
+                if not wireless_header:
+                    updates.append(
+                        {
+                            "range": "N1",
+                            "values": [[WIRELESS_EXCLUDING_M2M_HEADER]],
+                        }
+                    )
+                updates.append(
+                    {
+                        "range": "N2",
+                        "values": [[stats["total_wireless_excluding_m2m"]]],
+                    }
+                )
+                worksheet.batch_update(updates, value_input_option="RAW")
+                print(
+                    "Backfilled wireless subscribers excluding M2M for "
+                    + stats["data_month"]
+                    + "."
+                )
+                return
             print(
                 f"No newer TRAI report found; keeping saved values for "
                 f"{saved_month}."
@@ -672,7 +884,20 @@ def write_stats_to_sheet(stats, spreadsheet_id):
         updates.append(
             {"range": f"A1:J1", "values": [HEADERS]}
         )
+    if not wireless_header:
+        updates.append(
+            {
+                "range": "N1",
+                "values": [[WIRELESS_EXCLUDING_M2M_HEADER]],
+            }
+        )
     updates.append({"range": "A2:J2", "values": [values]})
+    updates.append(
+        {
+            "range": "N2",
+            "values": [[stats["total_wireless_excluding_m2m"]]],
+        }
+    )
     worksheet.batch_update(updates, value_input_option="RAW")
     print(
         "Updated TRAI subscriber stats for "
@@ -693,10 +918,16 @@ def write_fwa_stats_to_sheet(stats, spreadsheet_id):
         worksheet = spreadsheet.add_worksheet(
             title=TAB_NAME,
             rows=2,
-            cols=FWA_COLUMN + len(FWA_HEADERS) - 1,
+            cols=(
+                WIRELESS_DATA_USAGE_COLUMN
+                + len(WIRELESS_DATA_USAGE_HEADERS)
+                - 1
+            ),
         )
 
-    required_columns = FWA_COLUMN + len(FWA_HEADERS) - 1
+    required_columns = (
+        WIRELESS_DATA_USAGE_COLUMN + len(WIRELESS_DATA_USAGE_HEADERS) - 1
+    )
     if worksheet.col_count < required_columns:
         worksheet.add_cols(required_columns - worksheet.col_count)
 
@@ -714,8 +945,9 @@ def write_fwa_stats_to_sheet(stats, spreadsheet_id):
             f'The "{TAB_NAME}" tab has subscriber values but no header row.'
         )
 
-    fwa_headers = all_headers[FWA_COLUMN - 1:required_columns]
-    saved_values = worksheet.row_values(2)[FWA_COLUMN - 1:required_columns]
+    saved_row = worksheet.row_values(2)
+    fwa_headers = all_headers[FWA_COLUMN - 1:FWA_COLUMN - 1 + len(FWA_HEADERS)]
+    saved_values = saved_row[FWA_COLUMN - 1:FWA_COLUMN - 1 + len(FWA_HEADERS)]
     if any(value.strip() for value in fwa_headers) and fwa_headers != FWA_HEADERS:
         raise ValueError(
             f'The "{TAB_NAME}" tab has unexpected FWA column headers.'
@@ -726,6 +958,7 @@ def write_fwa_stats_to_sheet(stats, spreadsheet_id):
         raise ValueError(
             f'The "{TAB_NAME}" tab has FWA values but no FWA header row.'
         )
+    saved_fwa_quarter_end = None
     if saved_values and any(value.strip() for value in saved_values):
         if len(saved_values) < len(FWA_HEADERS) or not all(
             value.strip() for value in saved_values
@@ -734,41 +967,110 @@ def write_fwa_stats_to_sheet(stats, spreadsheet_id):
                 f'The latest FWA statistics row in "{TAB_NAME}" is incomplete.'
             )
         try:
-            saved_quarter_end = datetime.strptime(
+            saved_fwa_quarter_end = datetime.strptime(
                 saved_values[0], "%d %B %Y"
             ).date()
         except ValueError as error:
             raise ValueError(
                 f'The saved FWA quarter end in "{TAB_NAME}" is invalid.'
             ) from error
-        if saved_quarter_end >= stats["quarter_end"]:
-            print(
-                "No newer FWA quarter to save; keeping the saved value for "
-                f"{saved_values[0]}."
+
+    usage_headers = all_headers[
+        WIRELESS_DATA_USAGE_COLUMN - 1:required_columns
+    ]
+    saved_usage_values = saved_row[
+        WIRELESS_DATA_USAGE_COLUMN - 1:required_columns
+    ]
+    if (
+        any(value.strip() for value in usage_headers)
+        and usage_headers != WIRELESS_DATA_USAGE_HEADERS
+    ):
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has unexpected wireless data usage headers.'
+        )
+    if not any(value.strip() for value in usage_headers) and any(
+        value.strip() for value in saved_usage_values
+    ):
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has wireless data usage values '
+            "but no header row."
+        )
+    saved_usage_quarter_end = None
+    if saved_usage_values and any(value.strip() for value in saved_usage_values):
+        if len(saved_usage_values) < len(WIRELESS_DATA_USAGE_HEADERS) or not all(
+            value.strip() for value in saved_usage_values
+        ):
+            raise ValueError(
+                f'The latest wireless data usage row in "{TAB_NAME}" is incomplete.'
             )
-            return
+        try:
+            saved_usage_quarter_end = datetime.strptime(
+                saved_usage_values[0], "%d %B %Y"
+            ).date()
+        except ValueError as error:
+            raise ValueError(
+                f'The saved wireless data usage quarter in "{TAB_NAME}" is invalid.'
+            ) from error
 
     updates = []
     if not any(value.strip() for value in monthly_headers):
         updates.append({"range": "A1:J1", "values": [HEADERS]})
     if not any(value.strip() for value in fwa_headers):
         updates.append({"range": "K1:M1", "values": [FWA_HEADERS]})
-    updates.append(
-        {
-            "range": "K2:M2",
-            "values": [[
-                stats["quarter_end"].strftime("%d %B %Y"),
-                stats["subscribers"],
-                stats["source_url"],
-            ]],
-        }
-    )
-    worksheet.batch_update(updates, value_input_option="RAW")
-    print(
-        "Updated TRAI FWA subscribers for "
-        + stats["quarter_end"].strftime("%d %B %Y")
-        + "."
-    )
+    if (
+        saved_fwa_quarter_end is None
+        or saved_fwa_quarter_end < stats["quarter_end"]
+    ):
+        updates.append(
+            {
+                "range": "K2:M2",
+                "values": [[
+                    stats["quarter_end"].strftime("%d %B %Y"),
+                    stats["subscribers"],
+                    stats["source_url"],
+                ]],
+            }
+        )
+    if "average_wireless_data_usage" in stats:
+        if not any(value.strip() for value in usage_headers):
+            updates.append(
+                {
+                    "range": "O1:R1",
+                    "values": [WIRELESS_DATA_USAGE_HEADERS],
+                }
+            )
+        if (
+            saved_usage_quarter_end is None
+            or saved_usage_quarter_end < stats["quarter_end"]
+        ):
+            updates.append(
+                {
+                    "range": "O2:R2",
+                    "values": [[
+                        stats["quarter_end"].strftime("%d %B %Y"),
+                        stats["average_wireless_data_usage"],
+                        stats["average_revenue_realization_per_gb"],
+                        stats["source_url"],
+                    ]],
+                }
+            )
+    if updates:
+        worksheet.batch_update(updates, value_input_option="RAW")
+    if saved_fwa_quarter_end is None or saved_fwa_quarter_end < stats["quarter_end"]:
+        print(
+            "Updated TRAI FWA subscribers for "
+            + stats["quarter_end"].strftime("%d %B %Y")
+            + "."
+        )
+    if "average_wireless_data_usage" in stats and (
+        saved_usage_quarter_end is None
+        or saved_usage_quarter_end < stats["quarter_end"]
+    ):
+        print(
+            "Updated TRAI wireless data usage for "
+            + stats["quarter_end"].strftime("%d %B %Y")
+            + "."
+        )
 
 
 def log_source_error(error, spreadsheet_id, source_name="TRAI monthly subscription"):
@@ -811,9 +1113,21 @@ def log_source_error(error, spreadsheet_id, source_name="TRAI monthly subscripti
 def update_fwa_without_failing_workflow(spreadsheet_id):
     try:
         saved_quarter_end = read_saved_fwa_quarter(spreadsheet_id)
-        stats = fetch_latest_fwa_stats(saved_quarter_end)
+        saved_usage_quarter_end = read_saved_wireless_data_usage_quarter(
+            spreadsheet_id
+        )
+        stats = fetch_latest_fwa_stats(
+            saved_quarter_end,
+            saved_usage_quarter_end,
+        )
         if stats is not None:
             write_fwa_stats_to_sheet(stats, spreadsheet_id)
+            if stats.get("wireless_data_usage_error"):
+                log_source_error(
+                    stats["wireless_data_usage_error"],
+                    spreadsheet_id,
+                    source_name="TRAI wireless data usage",
+                )
     except Exception as error:
         try:
             log_source_error(
@@ -838,7 +1152,13 @@ def main():
         raise ValueError("Set the GOOGLE_SHEET_ID environment variable.")
     try:
         saved_data_month = read_saved_data_month(spreadsheet_id)
-        stats = fetch_latest_stats(saved_data_month)
+        saved_wireless_excluding_m2m = read_saved_wireless_excluding_m2m(
+            spreadsheet_id
+        )
+        stats = fetch_latest_stats(
+            saved_data_month,
+            wireless_excluding_m2m_missing=not saved_wireless_excluding_m2m,
+        )
         if stats is not None:
             write_stats_to_sheet(stats, spreadsheet_id)
     except Exception as error:
