@@ -531,9 +531,11 @@ def main():
     spreadsheet_id = os.environ.get("GOOGLE_SHEET_ID")
     if not spreadsheet_id:
         raise ValueError("Set the GOOGLE_SHEET_ID environment variable.")
-    saved_data_month = read_saved_data_month(spreadsheet_id)
     try:
+        saved_data_month = read_saved_data_month(spreadsheet_id)
         stats = fetch_latest_stats(saved_data_month)
+        if stats is not None:
+            write_stats_to_sheet(stats, spreadsheet_id)
     except Exception as error:
         try:
             log_source_error(error, spreadsheet_id)
@@ -542,10 +544,14 @@ def main():
                 "TRAI monthly subscription source failed and its error could "
                 f"not be written to the Log tab: {log_error}"
             ) from log_error
-        raise
-    if stats is None:
-        return
-    write_stats_to_sheet(stats, spreadsheet_id)
+        print(
+            "::warning::TRAI monthly subscription statistics failed; "
+            "previous Stats values were kept. See Log tab column S."
+        )
+        print(
+            "TRAI statistics collection skipped; the saved Stats values "
+            "were not changed."
+        )
 
 
 if __name__ == "__main__":
