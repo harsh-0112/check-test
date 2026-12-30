@@ -18,13 +18,15 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install free OCR and PDF dependencies
+      - name: Install Sheets, OCR, and PDF dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y tesseract-ocr
-          python -m pip install requests pypdf pypdfium2
+          python -m pip install gspread requests pypdf pypdfium2
 
       - name: Test summaries on three government documents
         run: python summarize_gov_docs.py --limit 3
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
