@@ -1,8 +1,9 @@
 """Refresh the latest TRAI telecom subscriber snapshot in Google Sheets."""
 
+import calendar
 import os
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from html.parser import HTMLParser
 from io import BytesIO
@@ -19,10 +20,20 @@ REPORTS_URL = (
     "https://www.trai.gov.in/release-publication/reports/"
     "telecom-subscriptions-reports"
 )
+PERFORMANCE_INDICATOR_REPORTS_URL = (
+    "https://www.trai.gov.in/release-publication/reports/"
+    "performance-indicators-reports"
+)
 TAB_NAME = "Stats"
 LOG_TAB_NAME = "Log"
 ERROR_LOG_COLUMN = 19
 ERROR_LOG_HEADER = "TRAI subscriber statistics errors (Asia/Kolkata)"
+FWA_COLUMN = 11
+FWA_HEADERS = [
+    "FWA quarter end",
+    "Wireless (FWA) Subscribers (million)",
+    "FWA PDF link",
+]
 HEADERS = [
     "Data month",
     "Total subscribers (million)",  
@@ -160,6 +171,99 @@ def latest_monthly_report(html):
         raise ValueError("No monthly TRAI Telecom Subscription Data PDF was found.")
     latest = max(reports, key=lambda report: (report[0], report[1]))
     return latest[2:]
+
+
+def latest_quarterly_performance_report(html):
+    parser = ReportPageParser()
+    parser.feed(html)
+    month_names = (
+        "January|February|March|April|May|June|July|August|September|"
+        "October|November|December"
+    )
+    period_pattern = re.compile(
+        rf"\b({month_names})\s*[–—-]\s*({month_names}),?\s+(20\d{{2}})\b",
+        flags=re.IGNORECASE,
+    )
+    reports = []
+    for item in parser.items:
+        title = " ".join(" ".join(item["text"]).split())
+        if not re.search(r"Performance\s+Indicators", title, flags=re.IGNORECASE):
+            continue
+        if re.search(r"\bYearly\b", title, flags=re.IGNORECASE):
+            continue
+        period_match = period_pattern.search(title)
+        pdf_links = [
+            urljoin(PERFORMANCE_INDICATOR_REPORTS_URL, link["href"])
+            for link in item["links"]
+            if ".pdf" in link["href"].lower()
+        ]
+        if not period_match or not pdf_links:
+            continue
+
+        start_month, end_month, year = period_match.groups()
+        period_end_month = datetime.strptime(end_month, "%B").month
+        period_end_year = int(year)
+        quarter_end = date(
+            period_end_year,
+            period_end_month,
+            calendar.monthrange(period_end_year, period_end_month)[1],
+        )
+        reports.append((quarter_end, title, pdf_links[0]))
+
+    if not reports:
+        raise ValueError(
+            "No quarterly TRAI Performance Indicators PDF was found."
+        )
+    return max(reports, key=lambda report: report[0])
+
+
+def parse_performance_indicator_fwa_pdf(pdf_content, listed_quarter_end):
+    reader = PdfReader(BytesIO(pdf_content), strict=False)
+    matches = []
+    for page_number, page in enumerate(reader.pages, start=1):
+        page_text = page.extract_text() or ""
+        normalized = re.sub(r"\s+", " ", page_text)
+        fwa_match = re.search(
+            r"Wireless\s*\(FWA\)\s*Subscribers\s+([\d,]+(?:\.\d+)?)\s+million",
+            normalized,
+            flags=re.IGNORECASE,
+        )
+        if not fwa_match:
+            continue
+
+        quarter_match = re.search(
+            r"Quarter\s+ending\s+(\d{1,2})(?:st|nd|rd|th)?\s+"
+            r"([A-Za-z]+)\s+(20\d{2})",
+            normalized,
+            flags=re.IGNORECASE,
+        )
+        if not quarter_match:
+            raise ValueError(
+                "The TRAI FWA snapshot page is missing its quarter-end date."
+            )
+        quarter_end = datetime.strptime(
+            " ".join(quarter_match.groups()), "%d %B %Y"
+        ).date()
+        value = Decimal(fwa_match.group(1).replace(",", "")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        matches.append((page_number, quarter_end, str(value)))
+
+    if len(matches) != 1:
+        raise ValueError(
+            "Expected one 'Wireless (FWA) Subscribers' total in the TRAI PDF; "
+            f"found {len(matches)}."
+        )
+    page_number, quarter_end, subscribers = matches[0]
+    if quarter_end != listed_quarter_end:
+        raise ValueError(
+            "The quarter end in the TRAI listing does not match the PDF."
+        )
+    return {
+        "quarter_end": quarter_end,
+        "subscribers": subscribers,
+        "pdf_page": page_number,
+    }
 
 
 def find_pdf_page(reader, phrase, description):
@@ -432,6 +536,81 @@ def fetch_latest_stats(saved_data_month=None):
     return stats
 
 
+def read_saved_fwa_quarter(spreadsheet_id):
+    import gspread
+
+    credentials_path = Path(__file__).resolve().parent / "service_account.json"
+    client = create_gspread_client(gspread, credentials_path, SCOPES)
+    spreadsheet = client.open_by_key(spreadsheet_id)
+    try:
+        worksheet = spreadsheet.worksheet(TAB_NAME)
+    except gspread.exceptions.WorksheetNotFound:
+        return None
+
+    headers = worksheet.row_values(1)
+    values = worksheet.row_values(2)
+    fwa_headers = headers[FWA_COLUMN - 1:FWA_COLUMN - 1 + len(FWA_HEADERS)]
+    fwa_values = values[FWA_COLUMN - 1:FWA_COLUMN - 1 + len(FWA_HEADERS)]
+    if not any(value.strip() for value in fwa_headers):
+        if any(value.strip() for value in fwa_values):
+            raise ValueError(
+                f'The "{TAB_NAME}" tab has FWA values but no FWA header row.'
+            )
+        return None
+    if fwa_headers != FWA_HEADERS:
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has unexpected FWA column headers.'
+        )
+    if not any(value.strip() for value in fwa_values):
+        return None
+    if len(fwa_values) < len(FWA_HEADERS) or not all(
+        value.strip() for value in fwa_values
+    ):
+        raise ValueError(
+            f'The latest FWA statistics row in "{TAB_NAME}" is incomplete.'
+        )
+    try:
+        return datetime.strptime(fwa_values[0], "%d %B %Y").date()
+    except ValueError as error:
+        raise ValueError(
+            f'The saved FWA quarter end in "{TAB_NAME}" is invalid.'
+        ) from error
+
+
+def fetch_latest_fwa_stats(saved_quarter_end=None):
+    page_response = requests.get(
+        PERFORMANCE_INDICATOR_REPORTS_URL,
+        headers=REQUEST_HEADERS,
+        timeout=30,
+    )
+    page_response.raise_for_status()
+    quarter_end, title, pdf_url = latest_quarterly_performance_report(
+        page_response.text
+    )
+    if saved_quarter_end and quarter_end <= saved_quarter_end:
+        print(
+            "No newer TRAI Performance Indicators quarter found; keeping "
+            f"the saved FWA value for {saved_quarter_end:%d %B %Y}."
+        )
+        return None
+
+    pdf_response = requests.get(pdf_url, headers=REQUEST_HEADERS, timeout=60)
+    pdf_response.raise_for_status()
+    stats = parse_performance_indicator_fwa_pdf(
+        pdf_response.content, quarter_end
+    )
+    stats.update(
+        {
+            "report_title": title,
+            "source_url": pdf_url,
+            "updated_at": (
+                datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+            ).strftime("%d/%m/%Y %H:%M:%S"),
+        }
+    )
+    return stats
+
+
 def write_stats_to_sheet(stats, spreadsheet_id):
     import gspread
 
@@ -502,7 +681,97 @@ def write_stats_to_sheet(stats, spreadsheet_id):
     )
 
 
-def log_source_error(error, spreadsheet_id):
+def write_fwa_stats_to_sheet(stats, spreadsheet_id):
+    import gspread
+
+    credentials_path = Path(__file__).resolve().parent / "service_account.json"
+    client = create_gspread_client(gspread, credentials_path, SCOPES)
+    spreadsheet = client.open_by_key(spreadsheet_id)
+    try:
+        worksheet = spreadsheet.worksheet(TAB_NAME)
+    except gspread.exceptions.WorksheetNotFound:
+        worksheet = spreadsheet.add_worksheet(
+            title=TAB_NAME,
+            rows=2,
+            cols=FWA_COLUMN + len(FWA_HEADERS) - 1,
+        )
+
+    required_columns = FWA_COLUMN + len(FWA_HEADERS) - 1
+    if worksheet.col_count < required_columns:
+        worksheet.add_cols(required_columns - worksheet.col_count)
+
+    all_headers = worksheet.row_values(1)
+    monthly_headers = all_headers[:len(HEADERS)]
+    if any(value.strip() for value in monthly_headers) and monthly_headers != HEADERS:
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has unexpected subscriber-statistics headers.'
+        )
+    saved_monthly_values = worksheet.row_values(2)[:len(HEADERS)]
+    if not any(value.strip() for value in monthly_headers) and any(
+        value.strip() for value in saved_monthly_values
+    ):
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has subscriber values but no header row.'
+        )
+
+    fwa_headers = all_headers[FWA_COLUMN - 1:required_columns]
+    saved_values = worksheet.row_values(2)[FWA_COLUMN - 1:required_columns]
+    if any(value.strip() for value in fwa_headers) and fwa_headers != FWA_HEADERS:
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has unexpected FWA column headers.'
+        )
+    if not any(value.strip() for value in fwa_headers) and any(
+        value.strip() for value in saved_values
+    ):
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has FWA values but no FWA header row.'
+        )
+    if saved_values and any(value.strip() for value in saved_values):
+        if len(saved_values) < len(FWA_HEADERS) or not all(
+            value.strip() for value in saved_values
+        ):
+            raise ValueError(
+                f'The latest FWA statistics row in "{TAB_NAME}" is incomplete.'
+            )
+        try:
+            saved_quarter_end = datetime.strptime(
+                saved_values[0], "%d %B %Y"
+            ).date()
+        except ValueError as error:
+            raise ValueError(
+                f'The saved FWA quarter end in "{TAB_NAME}" is invalid.'
+            ) from error
+        if saved_quarter_end >= stats["quarter_end"]:
+            print(
+                "No newer FWA quarter to save; keeping the saved value for "
+                f"{saved_values[0]}."
+            )
+            return
+
+    updates = []
+    if not any(value.strip() for value in monthly_headers):
+        updates.append({"range": "A1:J1", "values": [HEADERS]})
+    if not any(value.strip() for value in fwa_headers):
+        updates.append({"range": "K1:M1", "values": [FWA_HEADERS]})
+    updates.append(
+        {
+            "range": "K2:M2",
+            "values": [[
+                stats["quarter_end"].strftime("%d %B %Y"),
+                stats["subscribers"],
+                stats["source_url"],
+            ]],
+        }
+    )
+    worksheet.batch_update(updates, value_input_option="RAW")
+    print(
+        "Updated TRAI FWA subscribers for "
+        + stats["quarter_end"].strftime("%d %B %Y")
+        + "."
+    )
+
+
+def log_source_error(error, spreadsheet_id, source_name="TRAI monthly subscription"):
     import gspread
 
     credentials_path = Path(__file__).resolve().parent / "service_account.json"
@@ -534,9 +803,33 @@ def log_source_error(error, spreadsheet_id):
     worksheet.update_cell(
         row_number,
         ERROR_LOG_COLUMN,
-        f"{timestamp} IST - TRAI monthly subscription source: {error}",
+        f"{timestamp} IST - {source_name} source: {error}",
     )
     print(f"Logged TRAI subscriber statistics source error in Log!S{row_number}.")
+
+
+def update_fwa_without_failing_workflow(spreadsheet_id):
+    try:
+        saved_quarter_end = read_saved_fwa_quarter(spreadsheet_id)
+        stats = fetch_latest_fwa_stats(saved_quarter_end)
+        if stats is not None:
+            write_fwa_stats_to_sheet(stats, spreadsheet_id)
+    except Exception as error:
+        try:
+            log_source_error(
+                error,
+                spreadsheet_id,
+                source_name="TRAI quarterly FWA subscriber",
+            )
+        except Exception as log_error:
+            print(
+                "::warning::TRAI quarterly FWA reading failed and could not "
+                f"be logged to the Sheet: {log_error}"
+            )
+        print(
+            "::warning::TRAI quarterly FWA reading failed; the saved FWA "
+            "value was kept. See Log tab column S."
+        )
 
 
 def main():
@@ -564,6 +857,7 @@ def main():
             "TRAI statistics collection skipped; the saved Stats values "
             "were not changed."
         )
+    update_fwa_without_failing_workflow(spreadsheet_id)
 
 
 if __name__ == "__main__":
