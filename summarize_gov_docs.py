@@ -1,8 +1,8 @@
-"""Test summaries of a few collected government documents without sheet writes."""
+"""Test or store Gemini summaries for collected government documents."""
 
 import argparse
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from io import BytesIO
 import json
@@ -14,6 +14,8 @@ import time
 
 import requests
 from pypdf import PdfReader
+
+from push_to_sheet import READONLY_SCOPES, SCOPES, create_gspread_client
 
 
 GEMINI_MODEL = "gemini-3.5-flash-lite"
@@ -29,13 +31,25 @@ SECTIONS = (
     "RoW",
     "Other ministry/state/research",
 )
-SHEET_READONLY_SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
 GOVERNMENT_MINISTRIES = {
     "dot": "DoT",
     "meity": "MeitY",
     "trai": "TRAI",
     "tec": "TEC",
 }
+ITEM_HEADERS = ["Date", "Ministry", "Title", "Link"]
+SUMMARY_HEADERS = [
+    "Summary",
+    "COAI takeaway",
+    "Deadline",
+    "Section",
+    "Summary sent",
+]
+LOG_TAB_NAME = "Log"
+SUMMARY_ERROR_LOG_COLUMN = 20
+SUMMARY_ERROR_LOG_HEADER = "Government document summary errors (Asia/Kolkata)"
+MANUAL_SENT_HEADER = "Sent"
+DOCUMENT_LOOKBACK_DAYS = 7
 VOID_TAGS = {
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
@@ -186,22 +200,25 @@ def extract_document(url):
     return text, "plain text page"
 
 
-def read_sheet_documents(service_account_json, spreadsheet_id, limit):
+def open_spreadsheet(service_account_json, spreadsheet_id, scopes):
     if not service_account_json or not spreadsheet_id:
         raise ValueError(
             "Both GOOGLE_SERVICE_ACCOUNT_JSON and GOOGLE_SHEET_ID are required."
         )
 
     import gspread
-    from google.oauth2.service_account import Credentials
-
-    service_account_info = json.loads(service_account_json)
-    credentials = Credentials.from_service_account_info(
-        service_account_info,
-        scopes=SHEET_READONLY_SCOPES,
+    client = create_gspread_client(
+        gspread,
+        Path(__file__).resolve().parent / "service_account.json",
+        scopes,
     )
-    client = gspread.authorize(credentials)
-    worksheet = client.open_by_key(spreadsheet_id).worksheet("Add items")
+    return client.open_by_key(spreadsheet_id)
+
+
+def read_sheet_documents(service_account_json, spreadsheet_id, limit):
+    worksheet = open_spreadsheet(
+        service_account_json, spreadsheet_id, READONLY_SCOPES
+    ).worksheet("Add items")
     values = worksheet.get_all_values()
     expected_headers = ["Date", "Ministry", "Title", "Link"]
     if not values or values[0][:len(expected_headers)] != expected_headers:
@@ -495,9 +512,262 @@ def write_input_error(message):
         print(text)
 
 
+def column_letter(column):
+    letters = ""
+    while column:
+        column, remainder = divmod(column - 1, 26)
+        letters = chr(65 + remainder) + letters
+    return letters
+
+
+def ensure_summary_headers(worksheet):
+    headers = worksheet.row_values(1)
+    if headers[:len(ITEM_HEADERS)] != ITEM_HEADERS:
+        raise ValueError(
+            'The "Add items" tab must start with Date, Ministry, Title, Link.'
+        )
+
+    for header in [MANUAL_SENT_HEADER] + SUMMARY_HEADERS:
+        matches = [index for index, value in enumerate(headers) if value == header]
+        if len(matches) > 1:
+            raise ValueError(f'The "Add items" tab has duplicate "{header}" columns.')
+        if matches:
+            continue
+        column = len(headers) + 1
+        if column > worksheet.col_count:
+            worksheet.add_cols(column - worksheet.col_count)
+        worksheet.update_cell(1, column, header)
+        headers.append(header)
+
+    return {header: index + 1 for index, header in enumerate(headers)}
+
+
+def append_summary_error(spreadsheet, item, error):
+    worksheet = spreadsheet.worksheet(LOG_TAB_NAME)
+    if worksheet.col_count < SUMMARY_ERROR_LOG_COLUMN:
+        worksheet.add_cols(SUMMARY_ERROR_LOG_COLUMN - worksheet.col_count)
+    log_values = worksheet.col_values(SUMMARY_ERROR_LOG_COLUMN)
+    if log_values and log_values[0] != SUMMARY_ERROR_LOG_HEADER:
+        raise ValueError(
+            'Log!T1 is in use; expected "'
+            + SUMMARY_ERROR_LOG_HEADER
+            + '".'
+        )
+    if not log_values:
+        worksheet.update_cell(
+            1, SUMMARY_ERROR_LOG_COLUMN, SUMMARY_ERROR_LOG_HEADER
+        )
+        log_values = [SUMMARY_ERROR_LOG_HEADER]
+
+    timestamp = (
+        datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+    ).strftime("%d/%m/%Y %H:%M:%S")
+    entry = " | ".join(
+        [
+            timestamp,
+            str(item.get("ministry") or ""),
+            str(item.get("title") or "")[:500],
+            str(item.get("url") or "")[:1000],
+            f"{type(error).__name__}: {error}"[:2000],
+        ]
+    )
+    row_number = max(2, len(log_values) + 1)
+    worksheet.update_cell(row_number, SUMMARY_ERROR_LOG_COLUMN, entry)
+    print(f"Logged government summary failure in Log!T{row_number}.")
+
+
+def record_summary_failure(spreadsheet, item, error):
+    print(f"Summary failed for {item.get('title') or '(untitled)'}: {error}")
+    try:
+        append_summary_error(spreadsheet, item, error)
+    except Exception as log_error:
+        print(
+            "::warning::Could not write a government summary error to "
+            f"Log!T: {type(log_error).__name__}: {log_error}"
+        )
+
+
+def pending_sheet_documents(values, headers):
+    columns = {header: index for index, header in enumerate(headers)}
+    today = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).date()
+    candidates = []
+    invalid = []
+
+    for row_number, row in enumerate(values[1:], start=2):
+        row = row + [""] * max(0, len(headers) - len(row))
+        date_text, ministry_text, title, link = (
+            str(row[columns[header]] or "").strip()
+            for header in ITEM_HEADERS
+        )
+        ministry = GOVERNMENT_MINISTRIES.get(ministry_text.casefold())
+        if not ministry:
+            continue
+        item = {
+            "date": date_text,
+            "title": title,
+            "ministry": ministry,
+            "url": link,
+            "row_number": row_number,
+        }
+        if not title or not link:
+            invalid.append((item, ValueError("Government row has a blank Title or Link.")))
+            continue
+        if not link.lower().startswith(("http://", "https://")):
+            invalid.append((item, ValueError("Government row Link is not an HTTP(S) URL.")))
+            continue
+        try:
+            item_date = datetime.strptime(date_text, "%d/%m/%Y").date()
+        except ValueError:
+            invalid.append(
+                (item, ValueError("Government row Date is not in DD/MM/YYYY format."))
+            )
+            continue
+        age_days = (today - item_date).days
+        if age_days < 0:
+            invalid.append((item, ValueError("Government row Date is in the future.")))
+            continue
+        if age_days >= DOCUMENT_LOOKBACK_DAYS:
+            continue
+
+        summary = str(row[columns["Summary"]] or "").strip()
+        takeaway = str(row[columns["COAI takeaway"]] or "").strip()
+        section = str(row[columns["Section"]] or "").strip()
+        complete = bool(
+            summary and takeaway and section in (
+                "Policy",
+                "Regulation",
+                "Technology",
+                "RoW",
+                "Other ministry/state/research",
+            )
+        )
+        candidates.append(
+            {
+                "item": item,
+                "item_date": item_date,
+                "complete": complete,
+                "url": link,
+            }
+        )
+
+    candidates.sort(
+        key=lambda candidate: (
+            candidate["item_date"],
+            candidate["item"]["row_number"],
+        ),
+        reverse=True,
+    )
+    completed_links = {
+        candidate["url"] for candidate in candidates if candidate["complete"]
+    }
+    seen = set()
+    pending = []
+    for candidate in candidates:
+        url = candidate["url"]
+        if url in seen or url in completed_links:
+            continue
+        seen.add(url)
+        if not candidate["complete"]:
+            pending.append(candidate["item"])
+    return pending, invalid
+
+
+def summarize_pending_sheet_items(service_account_json, spreadsheet_id, api_key):
+    spreadsheet = open_spreadsheet(service_account_json, spreadsheet_id, SCOPES)
+    worksheet = spreadsheet.worksheet("Add items")
+    columns = ensure_summary_headers(worksheet)
+    values = worksheet.get_all_values()
+    pending, invalid = pending_sheet_documents(values, list(columns))
+
+    failure_count = 0
+    for item, error in invalid:
+        failure_count += 1
+        record_summary_failure(spreadsheet, item, error)
+
+    if not pending:
+        print("No unsummarized government documents in the current 7-day window.")
+        if failure_count:
+            print(
+                "::warning::Some government rows could not be processed; "
+                "see Log column T. Collection continues."
+            )
+        return
+
+    if not api_key:
+        for item in pending:
+            failure_count += 1
+            record_summary_failure(
+                spreadsheet,
+                item,
+                RuntimeError("GEMINI_API_KEY GitHub secret is not configured."),
+            )
+        print(
+            "::warning::GEMINI_API_KEY is missing; document links remain in "
+            "Add items and summaries will retry on a later run."
+        )
+        return
+
+    quota_reached = False
+    for item in pending:
+        if quota_reached:
+            failure_count += 1
+            record_summary_failure(
+                spreadsheet,
+                item,
+                RuntimeError(
+                    "Skipped after Gemini returned HTTP 429; retry on the next run."
+                ),
+            )
+            continue
+        try:
+            text, read_method = extract_document(item["url"])
+            deadlines = deadline_candidates(text)
+            summary = summarize_with_gemini(item, text, deadlines, api_key)
+            values_by_header = {
+                "Summary": summary["summary"],
+                "COAI takeaway": summary["key_takeaway"],
+                "Deadline": summary["deadline"],
+                "Section": summary["section"],
+            }
+            worksheet.batch_update(
+                [
+                    {
+                        "range": (
+                            f"{column_letter(columns[header])}"
+                            f"{item['row_number']}"
+                        ),
+                        "values": [[value]],
+                    }
+                    for header, value in values_by_header.items()
+                ],
+                value_input_option="RAW",
+            )
+            print(
+                f"Stored summary for {item['title']} "
+                f"({read_method}; {summary['section']})."
+            )
+        except Exception as error:
+            failure_count += 1
+            record_summary_failure(spreadsheet, item, error)
+            if "HTTP 429" in str(error):
+                quota_reached = True
+
+    if failure_count:
+        print(
+            "::warning::Some government summaries were not saved; "
+            "see Log column T. Collection continues and pending items retry "
+            "on a later run."
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Test Gemini summaries on collected government documents."
+        description="Test or store Gemini summaries for government documents."
+    )
+    parser.add_argument(
+        "--production",
+        action="store_true",
+        help="Save summaries for recent unsummarized rows in Add items.",
     )
     parser.add_argument(
         "--directory",
@@ -509,6 +779,14 @@ def main():
     args = parser.parse_args()
     if args.limit < 1:
         raise ValueError("--limit must be at least 1.")
+
+    if args.production:
+        summarize_pending_sheet_items(
+            os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip(),
+            os.environ.get("GOOGLE_SHEET_ID", "").strip(),
+            os.environ.get("GEMINI_API_KEY", "").strip(),
+        )
+        return
 
     try:
         if (
