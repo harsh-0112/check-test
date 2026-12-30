@@ -370,18 +370,26 @@ def read_saved_data_month(spreadsheet_id):
     except gspread.exceptions.WorksheetNotFound:
         return None
 
-    existing_values = worksheet.get_all_values()
-    if not existing_values:
-        return None
     existing_headers = worksheet.row_values(1)[:len(HEADERS)]
+    if not any(value.strip() for value in existing_headers):
+        existing_headers = []
+    saved_values = worksheet.row_values(2)[:len(HEADERS)]
+    if not any(value.strip() for value in saved_values):
+        saved_values = []
+    if not existing_headers:
+        if saved_values:
+            raise ValueError(
+                f'The "{TAB_NAME}" tab has data but no header row.'
+            )
+        return None
     if existing_headers != HEADERS:
         raise ValueError(
             f'The "{TAB_NAME}" tab has unexpected column headers.'
         )
-    if len(existing_values) < 2 or not existing_values[1]:
+    if not saved_values:
         return None
 
-    saved_month = existing_values[1][0].strip()
+    saved_month = saved_values[0].strip()
     try:
         datetime.strptime(saved_month, "%B %Y")
     except ValueError as error:
@@ -437,19 +445,23 @@ def write_stats_to_sheet(stats, spreadsheet_id):
             title=TAB_NAME, rows=2, cols=len(HEADERS)
         )
 
-    existing_values = worksheet.get_all_values()
     existing_headers = worksheet.row_values(1)[:len(HEADERS)]
+    if not any(value.strip() for value in existing_headers):
+        existing_headers = []
     if existing_headers and existing_headers != HEADERS:
         raise ValueError(
             f'The "{TAB_NAME}" tab has unexpected column headers.'
         )
-    if not existing_headers and existing_values:
+    saved_values = worksheet.row_values(2)[:len(HEADERS)]
+    if not any(value.strip() for value in saved_values):
+        saved_values = []
+    if not existing_headers and saved_values:
         raise ValueError(
-            f'The "{TAB_NAME}" tab is not empty but has no header row.'
+            f'The "{TAB_NAME}" tab has data but no header row.'
         )
 
-    if len(existing_values) > 1 and existing_values[1]:
-        saved_month = existing_values[1][0].strip()
+    if existing_headers and saved_values:
+        saved_month = saved_values[0].strip()
         try:
             saved_period = datetime.strptime(saved_month, "%B %Y")
             new_period = datetime.strptime(stats["data_month"], "%B %Y")
