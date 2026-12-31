@@ -34,8 +34,11 @@ FWA_HEADERS = [
     "Wireless (FWA) Subscribers (million)",
     "FWA PDF link",
 ]
-WIRELESS_EXCLUDING_M2M_COLUMN = 14
-WIRELESS_EXCLUDING_M2M_HEADER = (
+WIRELESS_PUBLISHED_COLUMN = 14
+WIRELESS_PUBLISHED_HEADER = (
+    "Total Wireless (Mobile + FWA) Subscribers (million)"
+)
+LEGACY_WIRELESS_HEADER = (
     "Total Wireless (Mobile + FWA) subscribers excluding M2M (million)"
 )
 WIRELESS_DATA_USAGE_COLUMN = 15
@@ -520,13 +523,13 @@ def parse_report_pdf(pdf_content, listed_data_month):
         "psu_share": format_percentage(psu_total, total_subscribers),
         "tele_density": f"{combined_tele_density:.2f}",
         "total_wireless": format_millions(wireless_total),
-        "total_wireless_excluding_m2m": format_millions(
-            mobile_total + fwa_total
+        "total_wireless_published": str(
+            summary_millions[3].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         ),
     }
 
 
-def read_saved_wireless_excluding_m2m(spreadsheet_id):
+def read_saved_wireless_published(spreadsheet_id):
     import gspread
 
     credentials_path = Path(__file__).resolve().parent / "service_account.json"
@@ -540,16 +543,16 @@ def read_saved_wireless_excluding_m2m(spreadsheet_id):
     headers = worksheet.row_values(1)
     values = worksheet.row_values(2)
     header = (
-        headers[WIRELESS_EXCLUDING_M2M_COLUMN - 1]
-        if len(headers) >= WIRELESS_EXCLUDING_M2M_COLUMN
+        headers[WIRELESS_PUBLISHED_COLUMN - 1]
+        if len(headers) >= WIRELESS_PUBLISHED_COLUMN
         else ""
     )
     value = (
-        values[WIRELESS_EXCLUDING_M2M_COLUMN - 1]
-        if len(values) >= WIRELESS_EXCLUDING_M2M_COLUMN
+        values[WIRELESS_PUBLISHED_COLUMN - 1]
+        if len(values) >= WIRELESS_PUBLISHED_COLUMN
         else ""
     )
-    if header and header != WIRELESS_EXCLUDING_M2M_HEADER:
+    if header and header not in (WIRELESS_PUBLISHED_HEADER, LEGACY_WIRELESS_HEADER):
         raise ValueError(
             f'The "{TAB_NAME}" tab has an unexpected wireless subscriber header.'
         )
@@ -557,6 +560,8 @@ def read_saved_wireless_excluding_m2m(spreadsheet_id):
         raise ValueError(
             f'The "{TAB_NAME}" tab has wireless subscriber data without a header.'
         )
+    if header != WIRELESS_PUBLISHED_HEADER:
+        return None
     return str(value).strip() if value else None
 
 
@@ -602,7 +607,7 @@ def read_saved_data_month(spreadsheet_id):
 
 def fetch_latest_stats(
     saved_data_month=None,
-    wireless_excluding_m2m_missing=False,
+    wireless_published_missing=False,
 ):
     page_response = requests.get(
         REPORTS_URL, headers=REQUEST_HEADERS, timeout=30
@@ -615,7 +620,7 @@ def fetch_latest_stats(
         saved_period = datetime.strptime(saved_data_month, "%B %Y")
         report_period = datetime.strptime(data_month, "%B %Y")
         if report_period < saved_period or (
-            report_period == saved_period and not wireless_excluding_m2m_missing
+            report_period == saved_period and not wireless_published_missing
         ):
             print(
                 f"No newer TRAI report found; keeping saved values for "
@@ -787,18 +792,18 @@ def write_stats_to_sheet(stats, spreadsheet_id):
         worksheet = spreadsheet.add_worksheet(
             title=TAB_NAME,
             rows=2,
-            cols=WIRELESS_EXCLUDING_M2M_COLUMN,
+            cols=WIRELESS_PUBLISHED_COLUMN,
         )
 
-    required_columns = WIRELESS_EXCLUDING_M2M_COLUMN
+    required_columns = WIRELESS_PUBLISHED_COLUMN
     if worksheet.col_count < required_columns:
         worksheet.add_cols(required_columns - worksheet.col_count)
 
     all_headers = worksheet.row_values(1)
     existing_headers = all_headers[:len(HEADERS)]
     wireless_header = (
-        all_headers[WIRELESS_EXCLUDING_M2M_COLUMN - 1]
-        if len(all_headers) >= WIRELESS_EXCLUDING_M2M_COLUMN
+        all_headers[WIRELESS_PUBLISHED_COLUMN - 1]
+        if len(all_headers) >= WIRELESS_PUBLISHED_COLUMN
         else ""
     )
     if not any(value.strip() for value in existing_headers):
@@ -810,11 +815,15 @@ def write_stats_to_sheet(stats, spreadsheet_id):
     saved_row = worksheet.row_values(2)
     saved_values = saved_row[:len(HEADERS)]
     saved_wireless = (
-        saved_row[WIRELESS_EXCLUDING_M2M_COLUMN - 1]
-        if len(saved_row) >= WIRELESS_EXCLUDING_M2M_COLUMN
+        saved_row[WIRELESS_PUBLISHED_COLUMN - 1]
+        if len(saved_row) >= WIRELESS_PUBLISHED_COLUMN
+        and wireless_header == WIRELESS_PUBLISHED_HEADER
         else ""
     )
-    if wireless_header and wireless_header != WIRELESS_EXCLUDING_M2M_HEADER:
+    if wireless_header and wireless_header not in (
+        WIRELESS_PUBLISHED_HEADER,
+        LEGACY_WIRELESS_HEADER,
+    ):
         raise ValueError(
             f'The "{TAB_NAME}" tab has an unexpected wireless subscriber header.'
         )
@@ -839,24 +848,27 @@ def write_stats_to_sheet(stats, spreadsheet_id):
                 f'The saved data month in the "{TAB_NAME}" tab is invalid.'
             ) from error
         if saved_period >= new_period:
-            if saved_period == new_period and not saved_wireless:
+            if saved_period == new_period and (
+                wireless_header != WIRELESS_PUBLISHED_HEADER or not saved_wireless
+            ):
                 updates = []
-                if not wireless_header:
+                if wireless_header != WIRELESS_PUBLISHED_HEADER:
                     updates.append(
                         {
                             "range": "N1",
-                            "values": [[WIRELESS_EXCLUDING_M2M_HEADER]],
+                            "values": [[WIRELESS_PUBLISHED_HEADER]],
                         }
                     )
                 updates.append(
                     {
                         "range": "N2",
-                        "values": [[stats["total_wireless_excluding_m2m"]]],
+                        "values": [[stats["total_wireless_published"]]],
                     }
                 )
                 worksheet.batch_update(updates, value_input_option="RAW")
                 print(
-                    "Backfilled wireless subscribers excluding M2M for "
+                    "Saved published Total Wireless (Mobile + FWA) "
+                    "Subscribers for "
                     + stats["data_month"]
                     + "."
                 )
@@ -884,18 +896,18 @@ def write_stats_to_sheet(stats, spreadsheet_id):
         updates.append(
             {"range": f"A1:J1", "values": [HEADERS]}
         )
-    if not wireless_header:
+    if wireless_header != WIRELESS_PUBLISHED_HEADER:
         updates.append(
             {
                 "range": "N1",
-                "values": [[WIRELESS_EXCLUDING_M2M_HEADER]],
+                "values": [[WIRELESS_PUBLISHED_HEADER]],
             }
         )
     updates.append({"range": "A2:J2", "values": [values]})
     updates.append(
         {
             "range": "N2",
-            "values": [[stats["total_wireless_excluding_m2m"]]],
+            "values": [[stats["total_wireless_published"]]],
         }
     )
     worksheet.batch_update(updates, value_input_option="RAW")
@@ -1152,12 +1164,12 @@ def main():
         raise ValueError("Set the GOOGLE_SHEET_ID environment variable.")
     try:
         saved_data_month = read_saved_data_month(spreadsheet_id)
-        saved_wireless_excluding_m2m = read_saved_wireless_excluding_m2m(
+        saved_wireless_published = read_saved_wireless_published(
             spreadsheet_id
         )
         stats = fetch_latest_stats(
             saved_data_month,
-            wireless_excluding_m2m_missing=not saved_wireless_excluding_m2m,
+            wireless_published_missing=not saved_wireless_published,
         )
         if stats is not None:
             write_stats_to_sheet(stats, spreadsheet_id)
@@ -1165,10 +1177,10 @@ def main():
         try:
             log_source_error(error, spreadsheet_id)
         except Exception as log_error:
-            raise RuntimeError(
-                "TRAI monthly subscription source failed and its error could "
-                f"not be written to the Log tab: {log_error}"
-            ) from log_error
+            print(
+                "::warning::TRAI monthly subscription error could not be "
+                f"written to the Log tab: {log_error}"
+            )
         print(
             "::warning::TRAI monthly subscription statistics failed; "
             "previous Stats values were kept. See Log tab column S."
