@@ -53,13 +53,18 @@ HEADERS = [
     "Total subscribers (million)",  
     "Private operators (%)",
     "PSU operators (%)",
-    "Tele-density excluding M2M cellular mobile (%)",
+    "Overall tele-density (%)",
     "Total wireless (Mobile + FWA + M2M) subscribers (million)",
     "Report release date",
     "Report title",
     "Source URL",
     "Updated at (IST)",
 ]
+LEGACY_TELE_DENSITY_HEADER = (
+    "Tele-density excluding M2M cellular mobile (%)"
+)
+LEGACY_HEADERS = list(HEADERS)
+LEGACY_HEADERS[4] = LEGACY_TELE_DENSITY_HEADER
 REQUEST_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; COAI digest)"}
 PRIVATE_OPERATORS = {
     "Bharti Airtel",
@@ -490,12 +495,6 @@ def parse_report_pdf(pdf_content, listed_data_month):
             "The appendix operator totals do not match the PDF summary."
         )
 
-    tele_density_match = re.search(
-        r"After excluding M2M subscriber base,\s*"
-        r"the wireless tele-density is\s*([\d.]+)\s*%",
-        normalized_summary,
-        flags=re.IGNORECASE,
-    )
     overall_density_match = re.search(
         r"Overall Tele-density[^ ]*\s+"
         r"([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%\s+"
@@ -503,12 +502,9 @@ def parse_report_pdf(pdf_content, listed_data_month):
         normalized_summary,
         flags=re.IGNORECASE,
     )
-    if not tele_density_match or not overall_density_match:
-        raise ValueError("TRAI PDF is missing the tele-density values.")
-    combined_tele_density = (
-        Decimal(tele_density_match.group(1))
-        + Decimal(overall_density_match.group(5))
-    )
+    if not overall_density_match:
+        raise ValueError("TRAI PDF is missing the overall tele-density value.")
+    overall_tele_density = Decimal(overall_density_match.group(6))
     private_total = sum(combined[operator] for operator in PRIVATE_OPERATORS)
     psu_total = sum(combined[operator] for operator in PSU_OPERATORS)
     if private_total + psu_total != total_subscribers:
@@ -518,10 +514,12 @@ def parse_report_pdf(pdf_content, listed_data_month):
 
     return {
         "data_month": pdf_data_month,
-        "total_subscribers": format_millions(total_subscribers),
+        "total_subscribers": str(
+            summary_millions[5].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        ),
         "private_share": format_percentage(private_total, total_subscribers),
         "psu_share": format_percentage(psu_total, total_subscribers),
-        "tele_density": f"{combined_tele_density:.2f}",
+        "tele_density": f"{overall_tele_density:.2f}",
         "total_wireless": format_millions(wireless_total),
         "total_wireless_published": str(
             summary_millions[3].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -588,7 +586,7 @@ def read_saved_data_month(spreadsheet_id):
                 f'The "{TAB_NAME}" tab has data but no header row.'
             )
         return None
-    if existing_headers != HEADERS:
+    if existing_headers != HEADERS and existing_headers != LEGACY_HEADERS:
         raise ValueError(
             f'The "{TAB_NAME}" tab has unexpected column headers.'
         )
@@ -605,9 +603,38 @@ def read_saved_data_month(spreadsheet_id):
     return saved_month
 
 
+def read_saved_tele_density(spreadsheet_id):
+    import gspread
+
+    credentials_path = Path(__file__).resolve().parent / "service_account.json"
+    client = create_gspread_client(gspread, credentials_path, SCOPES)
+    spreadsheet = client.open_by_key(spreadsheet_id)
+    try:
+        worksheet = spreadsheet.worksheet(TAB_NAME)
+    except gspread.exceptions.WorksheetNotFound:
+        return None
+
+    headers = worksheet.row_values(1)
+    values = worksheet.row_values(2)
+    header = headers[4] if len(headers) >= 5 else ""
+    value = values[4] if len(values) >= 5 else ""
+    if header and header not in (HEADERS[4], LEGACY_TELE_DENSITY_HEADER):
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has an unexpected tele-density header.'
+        )
+    if not header and value:
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has tele-density data without a header.'
+        )
+    if header != HEADERS[4]:
+        return None
+    return str(value).strip() if value else None
+
+
 def fetch_latest_stats(
     saved_data_month=None,
     wireless_published_missing=False,
+    tele_density_missing=False,
 ):
     page_response = requests.get(
         REPORTS_URL, headers=REQUEST_HEADERS, timeout=30
@@ -620,7 +647,9 @@ def fetch_latest_stats(
         saved_period = datetime.strptime(saved_data_month, "%B %Y")
         report_period = datetime.strptime(data_month, "%B %Y")
         if report_period < saved_period or (
-            report_period == saved_period and not wireless_published_missing
+            report_period == saved_period
+            and not wireless_published_missing
+            and not tele_density_missing
         ):
             print(
                 f"No newer TRAI report found; keeping saved values for "
@@ -808,12 +837,31 @@ def write_stats_to_sheet(stats, spreadsheet_id):
     )
     if not any(value.strip() for value in existing_headers):
         existing_headers = []
-    if existing_headers and existing_headers != HEADERS:
+    if (
+        existing_headers
+        and existing_headers != HEADERS
+        and existing_headers != LEGACY_HEADERS
+    ):
         raise ValueError(
             f'The "{TAB_NAME}" tab has unexpected column headers.'
         )
+    tele_density_header = (
+        all_headers[4] if len(all_headers) >= 5 else ""
+    )
+    if tele_density_header and tele_density_header not in (
+        HEADERS[4],
+        LEGACY_TELE_DENSITY_HEADER,
+    ):
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has an unexpected tele-density header.'
+        )
     saved_row = worksheet.row_values(2)
     saved_values = saved_row[:len(HEADERS)]
+    saved_tele_density = (
+        saved_row[4]
+        if len(saved_row) >= 5 and tele_density_header == HEADERS[4]
+        else ""
+    )
     saved_wireless = (
         saved_row[WIRELESS_PUBLISHED_COLUMN - 1]
         if len(saved_row) >= WIRELESS_PUBLISHED_COLUMN
@@ -848,10 +896,28 @@ def write_stats_to_sheet(stats, spreadsheet_id):
                 f'The saved data month in the "{TAB_NAME}" tab is invalid.'
             ) from error
         if saved_period >= new_period:
-            if saved_period == new_period and (
+            need_tele_density = saved_period == new_period and (
+                tele_density_header != HEADERS[4] or not saved_tele_density
+            )
+            need_wireless = saved_period == new_period and (
                 wireless_header != WIRELESS_PUBLISHED_HEADER or not saved_wireless
-            ):
+            )
+            if need_tele_density or need_wireless:
                 updates = []
+                if tele_density_header != HEADERS[4]:
+                    updates.append(
+                        {
+                            "range": "E1",
+                            "values": [[HEADERS[4]]],
+                        }
+                    )
+                if need_tele_density:
+                    updates.append(
+                        {
+                            "range": "E2",
+                            "values": [[stats["tele_density"]]],
+                        }
+                    )
                 if wireless_header != WIRELESS_PUBLISHED_HEADER:
                     updates.append(
                         {
@@ -859,19 +925,20 @@ def write_stats_to_sheet(stats, spreadsheet_id):
                             "values": [[WIRELESS_PUBLISHED_HEADER]],
                         }
                     )
-                updates.append(
-                    {
-                        "range": "N2",
-                        "values": [[stats["total_wireless_published"]]],
-                    }
-                )
-                worksheet.batch_update(updates, value_input_option="RAW")
-                print(
-                    "Saved published Total Wireless (Mobile + FWA) "
-                    "Subscribers for "
-                    + stats["data_month"]
-                    + "."
-                )
+                if need_wireless:
+                    updates.append(
+                        {
+                            "range": "N2",
+                            "values": [[stats["total_wireless_published"]]],
+                        }
+                    )
+                if updates:
+                    worksheet.batch_update(updates, value_input_option="RAW")
+                    print(
+                        "Saved published TRAI monthly statistics for "
+                        + stats["data_month"]
+                        + "."
+                    )
                 return
             print(
                 f"No newer TRAI report found; keeping saved values for "
@@ -895,6 +962,13 @@ def write_stats_to_sheet(stats, spreadsheet_id):
     if not existing_headers:
         updates.append(
             {"range": f"A1:J1", "values": [HEADERS]}
+        )
+    elif tele_density_header != HEADERS[4]:
+        updates.append(
+            {
+                "range": "E1",
+                "values": [[HEADERS[4]]],
+            }
         )
     if wireless_header != WIRELESS_PUBLISHED_HEADER:
         updates.append(
@@ -945,7 +1019,11 @@ def write_fwa_stats_to_sheet(stats, spreadsheet_id):
 
     all_headers = worksheet.row_values(1)
     monthly_headers = all_headers[:len(HEADERS)]
-    if any(value.strip() for value in monthly_headers) and monthly_headers != HEADERS:
+    if (
+        any(value.strip() for value in monthly_headers)
+        and monthly_headers != HEADERS
+        and monthly_headers != LEGACY_HEADERS
+    ):
         raise ValueError(
             f'The "{TAB_NAME}" tab has unexpected subscriber-statistics headers.'
         )
@@ -1167,9 +1245,11 @@ def main():
         saved_wireless_published = read_saved_wireless_published(
             spreadsheet_id
         )
+        saved_tele_density = read_saved_tele_density(spreadsheet_id)
         stats = fetch_latest_stats(
             saved_data_month,
             wireless_published_missing=not saved_wireless_published,
+            tele_density_missing=not saved_tele_density,
         )
         if stats is not None:
             write_stats_to_sheet(stats, spreadsheet_id)
