@@ -631,8 +631,35 @@ def read_saved_tele_density(spreadsheet_id):
     return str(value).strip() if value else None
 
 
+def read_saved_source_url(spreadsheet_id):
+    import gspread
+
+    credentials_path = Path(__file__).resolve().parent / "service_account.json"
+    client = create_gspread_client(gspread, credentials_path, SCOPES)
+    spreadsheet = client.open_by_key(spreadsheet_id)
+    try:
+        worksheet = spreadsheet.worksheet(TAB_NAME)
+    except gspread.exceptions.WorksheetNotFound:
+        return None
+
+    headers = worksheet.row_values(1)
+    values = worksheet.row_values(2)
+    header = headers[8] if len(headers) >= 9 else ""
+    value = values[8] if len(values) >= 9 else ""
+    if header and header != HEADERS[8]:
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has an unexpected source URL header.'
+        )
+    if not header and value:
+        raise ValueError(
+            f'The "{TAB_NAME}" tab has a source URL without a header.'
+        )
+    return str(value).strip() if header == HEADERS[8] and value else None
+
+
 def fetch_latest_stats(
     saved_data_month=None,
+    saved_source_url=None,
     wireless_published_missing=False,
     tele_density_missing=False,
 ):
@@ -646,16 +673,29 @@ def fetch_latest_stats(
     if saved_data_month:
         saved_period = datetime.strptime(saved_data_month, "%B %Y")
         report_period = datetime.strptime(data_month, "%B %Y")
-        if report_period < saved_period or (
-            report_period == saved_period
-            and not wireless_published_missing
-            and not tele_density_missing
-        ):
+        if report_period < saved_period:
             print(
                 f"No newer TRAI report found; keeping saved values for "
                 f"{saved_data_month}."
             )
             return None
+        if report_period == saved_period:
+            link_unchanged = bool(saved_source_url) and pdf_url == saved_source_url
+            if (
+                link_unchanged
+                and not wireless_published_missing
+                and not tele_density_missing
+            ):
+                print(
+                    f"No newer TRAI report found; keeping saved values for "
+                    f"{saved_data_month}."
+                )
+                return None
+            if not link_unchanged:
+                print(
+                    "TRAI monthly report PDF link changed or was missing for "
+                    f"{data_month}; reading the PDF from the page link."
+                )
 
     pdf_response = requests.get(pdf_url, headers=REQUEST_HEADERS, timeout=60)
     pdf_response.raise_for_status()
@@ -885,67 +925,7 @@ def write_stats_to_sheet(stats, spreadsheet_id):
         raise ValueError(
             f'The "{TAB_NAME}" tab has data but no header row.'
         )
-
-    if existing_headers and saved_values:
-        saved_month = saved_values[0].strip()
-        try:
-            saved_period = datetime.strptime(saved_month, "%B %Y")
-            new_period = datetime.strptime(stats["data_month"], "%B %Y")
-        except ValueError as error:
-            raise ValueError(
-                f'The saved data month in the "{TAB_NAME}" tab is invalid.'
-            ) from error
-        if saved_period >= new_period:
-            need_tele_density = saved_period == new_period and (
-                tele_density_header != HEADERS[4] or not saved_tele_density
-            )
-            need_wireless = saved_period == new_period and (
-                wireless_header != WIRELESS_PUBLISHED_HEADER or not saved_wireless
-            )
-            if need_tele_density or need_wireless:
-                updates = []
-                if tele_density_header != HEADERS[4]:
-                    updates.append(
-                        {
-                            "range": "E1",
-                            "values": [[HEADERS[4]]],
-                        }
-                    )
-                if need_tele_density:
-                    updates.append(
-                        {
-                            "range": "E2",
-                            "values": [[stats["tele_density"]]],
-                        }
-                    )
-                if wireless_header != WIRELESS_PUBLISHED_HEADER:
-                    updates.append(
-                        {
-                            "range": "N1",
-                            "values": [[WIRELESS_PUBLISHED_HEADER]],
-                        }
-                    )
-                if need_wireless:
-                    updates.append(
-                        {
-                            "range": "N2",
-                            "values": [[stats["total_wireless_published"]]],
-                        }
-                    )
-                if updates:
-                    worksheet.batch_update(updates, value_input_option="RAW")
-                    print(
-                        "Saved published TRAI monthly statistics for "
-                        + stats["data_month"]
-                        + "."
-                    )
-                return
-            print(
-                f"No newer TRAI report found; keeping saved values for "
-                f"{saved_month}."
-            )
-            return
-
+    saved_source_url = saved_row[8] if len(saved_row) >= 9 else ""
     values = [
         stats["data_month"],
         stats["total_subscribers"],
@@ -958,6 +938,66 @@ def write_stats_to_sheet(stats, spreadsheet_id):
         stats["source_url"],
         stats["updated_at"],
     ]
+
+    if existing_headers and saved_values:
+        saved_month = saved_values[0].strip()
+        try:
+            saved_period = datetime.strptime(saved_month, "%B %Y")
+            new_period = datetime.strptime(stats["data_month"], "%B %Y")
+        except ValueError as error:
+            raise ValueError(
+                f'The saved data month in the "{TAB_NAME}" tab is invalid.'
+            ) from error
+        if saved_period >= new_period:
+            link_changed = (
+                saved_period == new_period
+                and saved_source_url != stats["source_url"]
+            )
+            need_update = saved_period == new_period and (
+                link_changed
+                or tele_density_header != HEADERS[4]
+                or not saved_tele_density
+                or wireless_header != WIRELESS_PUBLISHED_HEADER
+                or not saved_wireless
+            )
+            if need_update:
+                updates = []
+                if tele_density_header != HEADERS[4]:
+                    updates.append(
+                        {
+                            "range": "E1",
+                            "values": [[HEADERS[4]]],
+                        }
+                    )
+                if wireless_header != WIRELESS_PUBLISHED_HEADER:
+                    updates.append(
+                        {
+                            "range": "N1",
+                            "values": [[WIRELESS_PUBLISHED_HEADER]],
+                        }
+                    )
+                updates.append({"range": "A2:J2", "values": [values]})
+                updates.append(
+                    {
+                        "range": "N2",
+                        "values": [[stats["total_wireless_published"]]],
+                    }
+                )
+                worksheet.batch_update(updates, value_input_option="RAW")
+                print(
+                    ("Updated TRAI monthly report link and numbers for "
+                     if link_changed else
+                     "Saved published TRAI monthly statistics for ")
+                    + stats["data_month"]
+                    + "."
+                )
+                return
+            print(
+                f"No newer TRAI report found; keeping saved values for "
+                f"{saved_month}."
+            )
+            return
+
     updates = []
     if not existing_headers:
         updates.append(
@@ -1246,8 +1286,10 @@ def main():
             spreadsheet_id
         )
         saved_tele_density = read_saved_tele_density(spreadsheet_id)
+        saved_source_url = read_saved_source_url(spreadsheet_id)
         stats = fetch_latest_stats(
             saved_data_month,
+            saved_source_url=saved_source_url,
             wireless_published_missing=not saved_wireless_published,
             tele_density_missing=not saved_tele_density,
         )
